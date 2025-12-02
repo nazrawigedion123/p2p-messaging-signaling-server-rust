@@ -12,3 +12,8 @@ futures = "0.3"
 uuid = { version = "1", features = ["v4"] }
 dashmap = "5"
 tokio-stream = "0.1"
+
+
+# Required for Shuttle deployment
+shuttle-runtime = "0.45"
+shuttle-warp = "0.45"
