@@ -1,8 +1,8 @@
 // src/handler.rs
 use crate::model::{PeerInfo, SignalMessage};
-use futures::{FutureExt, StreamExt};
+use futures::StreamExt;
 use tokio::sync::mpsc;
-use warp::ws::{Message, WebSocket};
+use actix_ws::Message;
 use uuid::Uuid;
 use std::sync::Arc;
 use dashmap::DashMap;
@@ -12,32 +12,38 @@ pub type Peers = Arc<DashMap<String, PeerState>>;
 
 #[derive(Debug)]
 pub struct PeerState {
-    pub tx: mpsc::UnboundedSender<Result<Message, warp::Error>>,
+    pub tx: mpsc::UnboundedSender<String>,
     pub username: Option<String>,
     pub room: Option<String>,
 }
-pub async fn handle_connection(ws: WebSocket, peers: Peers) {
-    let (client_ws_sender, mut client_ws_rcv) = ws.split();
-    let (client_sender, client_rcv) = mpsc::unbounded_channel();
 
-    let client_rcv = tokio_stream::wrappers::UnboundedReceiverStream::new(client_rcv);
-    let send_task = tokio::task::spawn(client_rcv.forward(client_ws_sender).map(|result| {
-        if let Err(e) = result {
-            eprintln!("error sending websocket msg: {}", e);
-        }
-    }));
-
+pub async fn handle_connection(
+    mut session: actix_ws::Session,
+    mut msg_stream: actix_ws::MessageStream,
+    peers: Peers,
+) {
+    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    
     let peer_id = Uuid::new_v4().to_string();
-
     println!("{} connected, awaiting login", peer_id);
 
-    let initial_msg = client_ws_rcv.next().await;
+    // Spawn a task to send messages from the channel to the WebSocket
+    let mut session_clone = session.clone();
+    actix_web::rt::spawn(async move {
+        while let Some(msg) = rx.recv().await {
+            if session_clone.text(msg).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    // Wait for the initial login message
     let mut username: Option<String> = None;
 
-    if let Some(Ok(msg)) = initial_msg {
-        if msg.is_text() {
-            if let Ok(text) = msg.to_str() {
-                if let Ok(signal_msg) = serde_json::from_str::<SignalMessage>(text) {
+    if let Some(Ok(msg)) = msg_stream.next().await {
+        match msg {
+            Message::Text(text) => {
+                if let Ok(signal_msg) = serde_json::from_str::<SignalMessage>(&text) {
                     if let SignalMessage::Login { username: login_username } = signal_msg {
                         username = Some(login_username);
                     } else {
@@ -47,8 +53,10 @@ pub async fn handle_connection(ws: WebSocket, peers: Peers) {
                     eprintln!("Failed to parse initial message from {}: {}", peer_id, text);
                 }
             }
-        } else if msg.is_close() {
-            println!("{} disconnected during initial handshake", peer_id);
+            Message::Close(_) => {
+                println!("{} disconnected during initial handshake", peer_id);
+            }
+            _ => {}
         }
     } else {
         eprintln!("{} disconnected before sending initial message.", peer_id);
@@ -56,36 +64,33 @@ pub async fn handle_connection(ws: WebSocket, peers: Peers) {
 
     if let Some(user) = username {
         peers.insert(peer_id.clone(), PeerState {
-            tx: client_sender,
+            tx,
             username: Some(user.clone()),
             room: None,
         });
         println!("{} logged in as {}", peer_id, user);
 
-        while let Some(result) = client_ws_rcv.next().await {
-            let msg = match result {
-                Ok(msg) => msg,
-                Err(e) => {
-                    eprintln!("error receiving ws message for id: {}): {}", peer_id, e);
-                    break;
-                }
-            };
-            
-            if msg.is_text() {
-                if let Ok(text) = msg.to_str() {
-                    if let Ok(signal_msg) = serde_json::from_str::<SignalMessage>(text) {
+        // Handle incoming messages
+        while let Some(Ok(msg)) = msg_stream.next().await {
+            match msg {
+                Message::Text(text) => {
+                    if let Ok(signal_msg) = serde_json::from_str::<SignalMessage>(&text) {
                         process_message(&peer_id, signal_msg, &peers).await;
                     } else {
                         eprintln!("Failed to parse message from {}: {}", peer_id, text);
                     }
                 }
-            } else if msg.is_close() {
-                break;
+                Message::Ping(bytes) => {
+                    if session.pong(&bytes).await.is_err() {
+                        break;
+                    }
+                }
+                Message::Close(_) => {
+                    break;
+                }
+                _ => {}
             }
         }
-    } else {
-        // If login failed, ensure the send_task is aborted and connection is dropped.
-        send_task.abort();
     }
 
     // Cleanup
@@ -95,6 +100,8 @@ pub async fn handle_connection(ws: WebSocket, peers: Peers) {
         }
     }
     println!("{} disconnected", peer_id);
+    
+    let _ = session.close(None).await;
 }
 
 async fn process_message(peer_id: &str, msg: SignalMessage, peers: &Peers) {
@@ -134,19 +141,7 @@ async fn process_message(peer_id: &str, msg: SignalMessage, peers: &Peers) {
             send_message(peer_id, SignalMessage::ExistingPeers { peers: existing_peers }, peers).await;
         }
         SignalMessage::Signal { target, data } => {
-            // Forward the signal to the target peer
-            // We wrap it in a Signal message again, but maybe we should have a wrapper?
-            // The client expects "Signal" with target (sender) and data.
-            // Wait, if A sends Signal to B, B needs to know it came from A.
-            // So we should modify the message or send a new one.
-            // Let's send a Signal message where 'target' is actually the 'source'.
-            // Or better, change the definition of SignalMessage to have 'source' field?
-            // But the client sends 'target'.
-            // Let's just reuse Signal but interpret 'target' as 'sender' when receiving?
-            // Or better: Server forwards it as:
-            // Signal { target: SENDER_ID, data }
-            // So the receiver knows who sent it.
-            
+            // Forward the signal to the target peer with the sender's ID
             send_message(&target, SignalMessage::Signal { target: peer_id.to_string(), data }, peers).await;
         }
         _ => {}
@@ -172,7 +167,7 @@ async fn broadcast_to_room(room: &str, msg: SignalMessage, exclude_peer_id: &str
     let json = serde_json::to_string(&msg).unwrap();
     for peer in peers.iter() {
         if peer.key() != exclude_peer_id && peer.room.as_deref() == Some(room) {
-             let _ = peer.tx.send(Ok(Message::text(&json)));
+             let _ = peer.tx.send(json.clone());
         }
     }
 }
@@ -180,6 +175,6 @@ async fn broadcast_to_room(room: &str, msg: SignalMessage, exclude_peer_id: &str
 async fn send_message(peer_id: &str, msg: SignalMessage, peers: &Peers) {
     if let Some(peer) = peers.get(peer_id) {
         let json = serde_json::to_string(&msg).unwrap();
-        let _ = peer.tx.send(Ok(Message::text(json)));
+        let _ = peer.tx.send(json);
     }
 }

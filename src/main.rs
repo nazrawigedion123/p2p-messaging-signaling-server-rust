@@ -1,9 +1,11 @@
+// src/main.rs
 mod handler;
 mod model;
 
+use actix_web::{web::{self, ServiceConfig}, HttpRequest, HttpResponse};
+use shuttle_actix_web::ShuttleActixWeb;
 use std::sync::Arc;
 use dashmap::DashMap;
-use warp::Filter;
 
 // Import PeerState from handler to define the PeerMap type alias
 use crate::handler::PeerState;
@@ -11,24 +13,35 @@ use crate::handler::PeerState;
 // Define the PeerMap type alias, matching handler.rs
 pub type PeerMap = Arc<DashMap<String, PeerState>>;
 
-// Use the Shuttle entry point macro and the correct return type (Removed ServiceResult)
+async fn websocket(
+    req: HttpRequest,
+    body: web::Payload,
+    peers: web::Data<PeerMap>,
+) -> actix_web::Result<HttpResponse> {
+    let (response, session, msg_stream) = actix_ws::handle(&req, body)?;
+
+    // Clone the peers for the handler
+    let peers = peers.get_ref().clone();
+
+    // Spawn the connection handler
+    actix_web::rt::spawn(handler::handle_connection(session, msg_stream, peers));
+
+    Ok(response)
+}
+
 #[shuttle_runtime::main]
-async fn main() -> shuttle_warp::ShuttleWarp<(impl warp::Reply,)> {
+async fn main() -> ShuttleActixWeb<impl FnOnce(&mut ServiceConfig) + Send + Clone + 'static> {
     let peers: PeerMap = Arc::new(DashMap::new());
-    
-    // Cloning peers for the filter closure
-    let peers_filter = warp::any().map(move || peers.clone());
+    let app_state = web::Data::new(peers);
 
-    let chat = warp::path("ws")
-        .and(warp::ws())
-        .and(peers_filter)
-        .map(|ws: warp::ws::Ws, peers| {
-            // The upgrade handler is moved into a new task by warp
-            ws.on_upgrade(move |socket| handler::handle_connection(socket, peers))
-        });
+    let config = move |cfg: &mut ServiceConfig| {
+        cfg.service(
+            web::resource("/ws")
+                .app_data(app_state)
+                .route(web::get().to(websocket)),
+        );
+    };
 
-    // Shuttle handles running the server (warp::serve().run()), so we just return the filter.
-    println!("Signaling server successfully configured. Returning Filter to Shuttle.");
-
-    Ok(chat.boxed().into())
+    println!("Signaling server successfully configured. Returning config to Shuttle.");
+    Ok(config.into())
 }
